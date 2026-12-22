@@ -107,6 +107,60 @@ defmodule ExperimentHubWeb.PowerEstimateControllerTest do
       assert response["data"]["estimated_days"] == nil
     end
 
+    test "sends the engine an absolute effect: relative mde times the baseline rate", %{
+      conn: conn
+    } do
+      test_pid = self()
+
+      Req.Test.stub(@stub_name, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(test_pid, {:engine_request, Jason.decode!(body)})
+
+        Req.Test.json(conn, %{"sample_size_per_variant" => 6690, "total_sample_size" => 13_380})
+      end)
+
+      conn =
+        post(conn, "/api/v1/power-estimate", %{
+          "baseline_rate" => 0.10,
+          "mde" => 0.15,
+          "num_variants" => 2
+        })
+
+      assert json_response(conn, 200)
+      assert_received {:engine_request, request}
+      # 15% of a 10% baseline is 1.5 percentage points, not 15.
+      assert_in_delta request["minimum_detectable_effect"], 0.015, 1.0e-9
+      assert request["baseline_rate"] == 0.10
+    end
+
+    test "returns 422 without calling the engine when the target rate reaches 100%", %{
+      conn: conn
+    } do
+      test_pid = self()
+
+      Req.Test.stub(@stub_name, fn conn ->
+        send(test_pid, :engine_called)
+        Req.Test.json(conn, %{})
+      end)
+
+      conn =
+        post(conn, "/api/v1/power-estimate", %{
+          "baseline_rate" => 0.60,
+          "mde" => 0.80,
+          "num_variants" => 2
+        })
+
+      assert json_response(conn, 422)["error"] == "invalid_input"
+      refute_received :engine_called
+    end
+
+    test "returns 422 when baseline_rate or mde is missing or not a number", %{conn: conn} do
+      for params <- [%{"baseline_rate" => 0.05}, %{"baseline_rate" => "5%", "mde" => 0.1}] do
+        assert json_response(post(conn, "/api/v1/power-estimate", params), 422)["error"] ==
+                 "invalid_input"
+      end
+    end
+
     test "returns 502 when the statistical engine has a server error (5xx)", %{conn: conn} do
       Req.Test.stub(@stub_name, fn conn ->
         Plug.Conn.send_resp(conn, 500, Jason.encode!(%{"detail" => "internal error"}))

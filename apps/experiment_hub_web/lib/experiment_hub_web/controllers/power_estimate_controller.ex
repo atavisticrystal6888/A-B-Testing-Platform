@@ -18,16 +18,33 @@ defmodule ExperimentHubWeb.PowerEstimateController do
   Body: `%{"baseline_rate" => float, "mde" => float, "significance_level" =>
   float, "power" => float, "num_variants" => integer}`.
 
-  `mde` (relative minimum detectable effect, as used by the dashboard) is
-  translated to the engine's `minimum_detectable_effect` field name — the
-  two are not the same key, see statistical_engine/src/models/power.py.
+  `mde` is relative to the baseline (0.10 means "10% better than today"), as
+  the dashboard labels it. The engine's `minimum_detectable_effect` is an
+  absolute difference in rates (see statistical_engine/src/models/power.py),
+  so it is converted here: a 15% lift on a 10% baseline is 0.015, not 0.15.
   """
   def create(conn, params) do
+    case absolute_effect(params["baseline_rate"], params["mde"]) do
+      {:ok, effect} -> request_estimate(conn, params, effect)
+      :error -> invalid_input(conn)
+    end
+  end
+
+  # The engine cannot size a test whose target rate is 100% or more; it fails
+  # with a 500, which would read as an outage instead of a bad input.
+  defp absolute_effect(baseline_rate, mde) when is_number(baseline_rate) and is_number(mde) do
+    effect = baseline_rate * mde
+    if baseline_rate + effect < 1, do: {:ok, effect}, else: :error
+  end
+
+  defp absolute_effect(_baseline_rate, _mde), do: :error
+
+  defp request_estimate(conn, params, effect) do
     tenant_id = conn.assigns[:current_scope].tenant_id
 
     engine_request = %{
       baseline_rate: params["baseline_rate"],
-      minimum_detectable_effect: params["mde"],
+      minimum_detectable_effect: effect,
       significance_level: params["significance_level"] || 0.05,
       power: params["power"] || 0.80,
       num_variants: params["num_variants"] || 2
